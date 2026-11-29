@@ -1,0 +1,1440 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+
+local VirtualInputManager = nil
+pcall(function()
+	VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
+local player = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+-- Kaynak kodunu bellekte sakla (Auto Execute / queue_on_teleport icin)
+pcall(function()
+	if typeof(getgenv) == "function" then
+		local env = getgenv()
+		if typeof(env.TITAN_EXEC_SOURCE) ~= "string" or #env.TITAN_EXEC_SOURCE < 50 then
+			if typeof(readfile) == "function" then
+				for _, p in ipairs({ "TitanExecMobile.lua", "titanexecmobile.lua", "TitanExec.lua", "autoexec/TitanExecMobile.lua" }) do
+					local okR, src = pcall(readfile, p)
+					if okR and typeof(src) == "string" and #src > 50 then
+						env.TITAN_EXEC_SOURCE = src
+						break
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- Ayarlar
+local NAPE_PART_NAME = "Nape"
+local MIN_HOOK_DISTANCE = 25
+local MAX_HOOK_DISTANCE = 210
+local STRIKE_DISTANCE = 28
+local MIN_FLY_SPEED = 60
+local MAX_FLY_SPEED = 350
+local PULL_SPEED = 155
+local RETREAT_SPEED = 125
+local RETREAT_DURATION = 0.70
+local ATTACK_DELAY = 0.20
+local FAIL_CHECK_WINDOW = 0.85
+local HOOK_COOLDOWN = 0.85
+local SCAN_INTERVAL = 0.65
+local GRAB_CHECK_INTERVAL = 0.20
+local BLADE_CHECK_INTERVAL = 0.25
+local ESCAPE_INTERVAL = 0.18
+local ESCAPE_HOLD_TIME = 0.045
+local OVERHEAD_HEIGHT = 125
+local OVERHEAD_REACH_DIST = 22
+local BLADE_RELOAD_INTERVAL = 0.45
+local REFILL_ESCALATION_DELAY = 1.60
+local TOP_REFILL_INTERVAL = 0.75
+local RESPAWN_CHECK_INTERVAL = 0.85
+local BLADE_RELOAD_KEY = Enum.KeyCode.R
+local TOGGLE_KEY = Enum.KeyCode.G
+
+local espEnabled = true
+local autoEnabled = false
+local autoEscapeEnabled = true
+local overheadStrikeEnabled = false
+local nineTitansWeakSpotEnabled = true
+local autoReloadBladesEnabled = true
+local autoRespawnEnabled = true
+local autoExecQueued = false
+
+local state = "HOOK_NAPE"
+local currentTargetNape = nil
+local currentAttackPart = nil
+local currentTitanModel = nil
+local clearedWeakSpots = {}
+
+local stateStartTime = tick()
+local lastAttackTime = 0
+local lastHookTime = 0
+local lastGrabKeyPress = 0
+local lastGrabCheck = 0
+local lastBladeCheck = 0
+local lastBladeReloadTime = 0
+local lastTopRefillTime = 0
+local lastRespawnAttempt = 0
+local deadSince = nil
+local outOfBladesSince = nil
+local lastScan = 0
+local hooksAttached = false
+local wasGrabbedLastFrame = false
+local cachedGrabbedState = false
+local cachedHasBlade = true
+local cachedUsableTool = nil
+local reachedOverhead = false
+local retreatDir = Vector3.new(0, 0.35, 1).Unit
+
+local waitingKillCheck = false
+local m1FiredAt = 0
+local aliveCountBeforeM1 = 0
+
+local cachedNapes = {}
+local napeMetaMap = {}
+local savedCollide = {}
+
+local function getGuiParent()
+	local target = nil
+	pcall(function()
+		if typeof(gethui) == "function" then
+			target = gethui()
+		end
+	end)
+	if not target then
+		pcall(function()
+			target = game:GetService("CoreGui")
+		end)
+	end
+	if not target then
+		target = player:FindFirstChildWhichIsA("PlayerGui") or player:WaitForChild("PlayerGui", 5)
+	end
+	return target
+end
+
+local guiParent = getGuiParent()
+if not guiParent then
+	warn("[TitanExec v17 Mobile] GUI parent bulunamadi.")
+	return
+end
+
+pcall(function()
+	local old = guiParent:FindFirstChild("TitanExecGui")
+	if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "TitanExecGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.Parent = guiParent
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 224, 0, 326)
+frame.Position = UDim2.new(0, 14, 0.24, 0)
+frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 20)
+title.Position = UDim2.new(0, 8, 0, 4)
+title.BackgroundTransparency = 1
+title.Text = "TITAN EXEC v17 MOBILE"
+title.TextColor3 = Color3.fromRGB(245, 245, 250)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 12
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 16)
+statusLabel.Position = UDim2.new(0, 8, 0, 22)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Durum: Hazir (Mobil)"
+statusLabel.TextColor3 = Color3.fromRGB(160, 190, 255)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 10
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = frame
+
+local function makeButton(yPos, text, bgColor, textSize)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -16, 0, 30)
+	btn.Position = UDim2.new(0, 8, 0, yPos)
+	btn.BackgroundColor3 = bgColor
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = textSize or 11
+	btn.Text = text
+	btn.Parent = frame
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+	return btn
+end
+
+local espBtn = makeButton(42, "Nape ESP: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local autoBtn = makeButton(76, "Oto Kesme: KAPALI", Color3.fromRGB(165, 45, 45), 11)
+local nineBtn = makeButton(110, "9 Titan Zayif Nokta: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local reloadBtn = makeButton(144, "Oto Kilic Yenile: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local respawnBtn = makeButton(178, "Oto Yeniden Baslat: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local overheadBtn = makeButton(212, "Ustten Saldiri: KAPALI", Color3.fromRGB(75, 78, 88), 11)
+
+-- Uçma Hızı Kaydırmalı Slider Bölümü
+local speedLabel = Instance.new("TextLabel")
+speedLabel.Size = UDim2.new(1, -16, 0, 16)
+speedLabel.Position = UDim2.new(0, 8, 0, 246)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Text = "Ucma Hizi: " .. tostring(PULL_SPEED)
+speedLabel.TextColor3 = Color3.fromRGB(225, 230, 240)
+speedLabel.Font = Enum.Font.GothamSemibold
+speedLabel.TextSize = 11
+speedLabel.TextXAlignment = Enum.TextXAlignment.Left
+speedLabel.Parent = frame
+
+local sliderTrack = Instance.new("TextButton")
+sliderTrack.Size = UDim2.new(1, -16, 0, 16)
+sliderTrack.Position = UDim2.new(0, 8, 0, 266)
+sliderTrack.BackgroundColor3 = Color3.fromRGB(45, 48, 58)
+sliderTrack.BorderSizePixel = 0
+sliderTrack.AutoButtonColor = false
+sliderTrack.Text = ""
+sliderTrack.Parent = frame
+Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(1, 0)
+
+local sliderFill = Instance.new("Frame")
+sliderFill.Size = UDim2.new((PULL_SPEED - MIN_FLY_SPEED) / (MAX_FLY_SPEED - MIN_FLY_SPEED), 0, 1, 0)
+sliderFill.BackgroundColor3 = Color3.fromRGB(70, 145, 255)
+sliderFill.BorderSizePixel = 0
+sliderFill.Parent = sliderTrack
+Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(1, 0)
+
+local sliderKnob = Instance.new("Frame")
+sliderKnob.Size = UDim2.new(0, 20, 0, 20)
+sliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+sliderKnob.Position = UDim2.new((PULL_SPEED - MIN_FLY_SPEED) / (MAX_FLY_SPEED - MIN_FLY_SPEED), 0, 0.5, 0)
+sliderKnob.BackgroundColor3 = Color3.fromRGB(245, 248, 255)
+sliderKnob.BorderSizePixel = 0
+sliderKnob.Parent = sliderTrack
+Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
+
+local draggingSlider = false
+
+local function updateSpeedFromAlpha(alpha)
+	alpha = math.clamp(alpha, 0, 1)
+	local newSpeed = math.floor(MIN_FLY_SPEED + (MAX_FLY_SPEED - MIN_FLY_SPEED) * alpha + 0.5)
+	PULL_SPEED = newSpeed
+	RETREAT_SPEED = math.max(70, math.floor(newSpeed * 0.80 + 0.5))
+
+	sliderFill.Size = UDim2.new(alpha, 0, 1, 0)
+	sliderKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
+	speedLabel.Text = "Ucma Hizi: " .. tostring(PULL_SPEED)
+end
+
+local function updateSpeedFromInputX(inputX)
+	local trackLeft = sliderTrack.AbsolutePosition.X
+	local trackWidth = sliderTrack.AbsoluteSize.X
+	if trackWidth <= 0 then return end
+	updateSpeedFromAlpha((inputX - trackLeft) / trackWidth)
+end
+
+sliderTrack.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		draggingSlider = true
+		frame.Draggable = false
+		updateSpeedFromInputX(input.Position.X)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not draggingSlider then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		updateSpeedFromInputX(input.Position.X)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if draggingSlider then
+			draggingSlider = false
+			frame.Draggable = true
+		end
+	end
+end)
+
+local function setStatus(txt)
+	pcall(function()
+		statusLabel.Text = "Durum: " .. tostring(txt)
+	end)
+end
+
+-- MOBIL AUTO EXECUTE (queue_on_teleport)
+local function getQueueTeleportFn()
+	local candidates = {
+		queue_on_teleport,
+		queueteleport,
+		queueonteleport,
+		syn and syn.queue_on_teleport,
+		fluxus and fluxus.queue_on_teleport,
+		krnl and krnl.queue_on_teleport,
+		delta and delta.queue_on_teleport,
+		arceus and arceus.queue_on_teleport,
+		codex and codex.queue_on_teleport,
+	}
+	for _, fn in ipairs(candidates) do
+		if typeof(fn) == "function" then
+			return fn
+		end
+	end
+	return nil
+end
+
+local function registerAutoExec(force)
+	if autoExecQueued and not force then return end
+	local queueFn = getQueueTeleportFn()
+	if not queueFn then return end
+
+	pcall(function()
+		local payload = nil
+		if typeof(getgenv) == "function" then
+			local env = getgenv()
+			if typeof(env.TITAN_EXEC_SOURCE) == "string" and #env.TITAN_EXEC_SOURCE > 50 then
+				payload = env.TITAN_EXEC_SOURCE
+			end
+		end
+
+		if not payload and typeof(readfile) == "function" then
+			for _, filePath in ipairs({ "TitanExecMobile.lua", "titanexecmobile.lua", "TitanExec.lua", "autoexec/TitanExecMobile.lua" }) do
+				local okRead, content = pcall(readfile, filePath)
+				if okRead and typeof(content) == "string" and #content > 50 then
+					payload = content
+					break
+				end
+			end
+		end
+
+		if payload then
+			queueFn(payload)
+			autoExecQueued = true
+		else
+			queueFn([[
+				task.wait(1)
+				if typeof(getgenv) == "function" and typeof(getgenv().TITAN_EXEC_SOURCE) == "string" then
+					local fn = loadstring(getgenv().TITAN_EXEC_SOURCE)
+					if typeof(fn) == "function" then fn() end
+				end
+			]])
+			autoExecQueued = true
+		end
+	end)
+end
+
+registerAutoExec(true)
+pcall(function()
+	player.OnTeleport:Connect(function()
+		registerAutoExec(true)
+	end)
+end)
+
+-- MOBIL YENIDEN BASLATMA (Respawn / Deploy / Reset)
+local function triggerMobileRespawn()
+	local now = tick()
+	if (now - lastRespawnAttempt) < RESPAWN_CHECK_INTERVAL then return end
+	lastRespawnAttempt = now
+	setStatus("Mobil Yeniden Baslatiliyor...")
+
+	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
+	if pGui then
+		for _, obj in ipairs(pGui:GetDescendants()) do
+			if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and obj.Visible then
+				local combined = string.lower(obj.Name .. " " .. (obj:IsA("TextButton") and (obj.Text or "") or ""))
+				if string.find(combined, "respawn")
+					or string.find(combined, "deploy")
+					or string.find(combined, "spawn")
+					or string.find(combined, "restart")
+					or string.find(combined, "retry")
+					or string.find(combined, "play")
+					or string.find(combined, "yeniden")
+					or string.find(combined, "dog")
+					or string.find(combined, "doğ") then
+					pcall(function()
+						if typeof(firesignal) == "function" then
+							firesignal(obj.MouseButton1Click)
+							firesignal(obj.Activated)
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	for _, rootObj in ipairs({ ReplicatedStorage, player }) do
+		for _, desc in ipairs(rootObj:GetDescendants()) do
+			if desc:IsA("RemoteEvent") then
+				local n = string.lower(desc.Name)
+				if string.find(n, "respawn") or string.find(n, "spawn") or string.find(n, "deploy") or string.find(n, "reset") then
+					pcall(function()
+						desc:FireServer()
+					end)
+				end
+			end
+		end
+	end
+
+	-- Karakter olu durumda bir sure beklerse BreakJoints ile yeniden dogmayi tetikle
+	if deadSince and (now - deadSince) >= 2.2 then
+		local char = player.Character
+		if char then
+			pcall(function()
+				char:BreakJoints()
+			end)
+		end
+		deadSince = now
+	end
+end
+
+-- 9 BUYUK TITAN TANIMLAMA
+local NINE_TITAN_PATTERNS = {
+	{ label = "Atak", keys = { "attack", "atak", "eren" } },
+	{ label = "Disi", keys = { "female", "disi", "dişi", "annie" } },
+	{ label = "Zirhli", keys = { "armored", "armor", "zirhli", "zırhlı", "reiner" } },
+	{ label = "Dev", keys = { "colossal", "colossus", "dev", "kolosal", "bertolt", "armin" } },
+	{ label = "Canavar", keys = { "beast", "canavar", "monkey", "maymun", "zeke" } },
+	{ label = "Cekic", keys = { "warhammer", "hammer", "cekic", "çekiç", "tybur" } },
+	{ label = "Kurucu", keys = { "founding", "founder", "kurucu", "ymir" } },
+	{ label = "Cene", keys = { "jaw", "cene", "çene", "porco", "marcel", "falco" } },
+	{ label = "Araba", keys = { "cart", "araba", "pieck" } },
+}
+
+local function detectNineTitanType(model)
+	if not model then return false, "" end
+	local combined = string.lower(model.Name)
+	if model.Parent and model.Parent ~= Workspace then
+		combined = combined .. " " .. string.lower(model.Parent.Name)
+	end
+
+	local okAttr, attrs = pcall(function() return model:GetAttributes() end)
+	if okAttr and typeof(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			combined = combined .. " " .. string.lower(tostring(k)) .. " " .. string.lower(tostring(v))
+		end
+	end
+
+	for _, child in ipairs(model:GetChildren()) do
+		if child:IsA("StringValue") then
+			combined = combined .. " " .. string.lower(child.Name) .. " " .. string.lower(child.Value)
+		elseif child:IsA("BoolValue") and child.Value == true then
+			combined = combined .. " " .. string.lower(child.Name)
+		end
+	end
+
+	for _, entry in ipairs(NINE_TITAN_PATTERNS) do
+		for _, kw in ipairs(entry.keys) do
+			if string.find(combined, kw, 1, true) then
+				return true, entry.label
+			end
+		end
+	end
+
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			local pn = string.lower(desc.Name)
+			if string.find(pn, "weak") or string.find(pn, "zayif") or string.find(pn, "armor") or string.find(pn, "zirh") or string.find(pn, "crystal") then
+				return true, "9-Titan"
+			end
+		end
+	end
+
+	return false, ""
+end
+
+local function isWeakSpotPart(part)
+	if not part or not part:IsA("BasePart") then return false end
+	if part.Name == NAPE_PART_NAME or part.Transparency >= 0.98 or part.LocalTransparencyModifier >= 0.95 then return false end
+	if clearedWeakSpots[part] then return false end
+
+	local n = string.lower(part.Name)
+	if string.find(n, "weak")
+		or string.find(n, "zayif")
+		or string.find(n, "zayıf")
+		or string.find(n, "armor")
+		or string.find(n, "zirh")
+		or string.find(n, "zırh")
+		or string.find(n, "crystal")
+		or string.find(n, "kristal")
+		or string.find(n, "knee")
+		or string.find(n, "diz")
+		or string.find(n, "ankle")
+		or string.find(n, "bilek")
+		or string.find(n, "eye")
+		or string.find(n, "goz")
+		or string.find(n, "göz")
+		or string.find(n, "joint")
+		or string.find(n, "eklem")
+		or string.find(n, "core")
+		or string.find(n, "plate")
+		or string.find(n, "shield") then
+		return true
+	end
+
+	for _, child in ipairs(part:GetChildren()) do
+		if child:IsA("BoolValue") then
+			local cn = string.lower(child.Name)
+			if string.find(cn, "broken") and child.Value == true then
+				return false
+			end
+			if (string.find(cn, "weak") or string.find(cn, "armor") or string.find(cn, "active")) and child.Value == true then
+				return true
+			end
+		elseif child:IsA("NumberValue") or child:IsA("IntValue") then
+			local cn = string.lower(child.Name)
+			if (string.find(cn, "health") or string.find(cn, "hp") or string.find(cn, "durability")) and child.Value > 0 then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function findNextWeakSpot(titanModel, fromPos)
+	if not nineTitansWeakSpotEnabled or not titanModel or not titanModel.Parent then
+		return nil
+	end
+
+	local bestPart = nil
+	local bestDist = math.huge
+
+	for _, desc in ipairs(titanModel:GetDescendants()) do
+		if desc:IsA("BasePart") and isWeakSpotPart(desc) then
+			local d = (fromPos - desc.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestPart = desc
+			end
+		end
+	end
+
+	return bestPart
+end
+
+local function sendKey(keyCode, isDown)
+	pcall(function()
+		if VirtualInputManager then
+			VirtualInputManager:SendKeyEvent(isDown, keyCode, false, game)
+		elseif typeof(keypress) == "function" and typeof(keyrelease) == "function" then
+			if isDown then keypress(keyCode.Value) else keyrelease(keyCode.Value) end
+		end
+	end)
+end
+
+local function pressKeyOnce(keyCode, holdTime)
+	sendKey(keyCode, true)
+	task.delay(holdTime or ESCAPE_HOLD_TIME, function()
+		sendKey(keyCode, false)
+	end)
+end
+
+local function setNoClip(char, enabled)
+	if not char then return end
+	if enabled then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				if savedCollide[part] == nil then
+					savedCollide[part] = part.CanCollide
+				end
+				part.CanCollide = false
+			end
+		end
+	else
+		for part, wasCollidable in pairs(savedCollide) do
+			if part and part.Parent then
+				part.CanCollide = wasCollidable
+			end
+		end
+		table.clear(savedCollide)
+	end
+end
+
+local function releaseHooks()
+	if not hooksAttached then return end
+	hooksAttached = false
+	sendKey(Enum.KeyCode.Q, false)
+	sendKey(Enum.KeyCode.E, false)
+end
+
+local function clearKillCheck()
+	waitingKillCheck = false
+	aliveCountBeforeM1 = 0
+end
+
+local function resetCombatState()
+	releaseHooks()
+	clearKillCheck()
+	table.clear(savedCollide)
+	table.clear(clearedWeakSpots)
+	deadSince = nil
+	outOfBladesSince = nil
+	state = "HOOK_NAPE"
+	currentTargetNape = nil
+	currentAttackPart = nil
+	currentTitanModel = nil
+	wasGrabbedLastFrame = false
+	cachedGrabbedState = false
+	reachedOverhead = false
+	stateStartTime = tick()
+end
+
+local function enterRetreat(root, targetPos)
+	releaseHooks()
+	clearKillCheck()
+	reachedOverhead = false
+	state = "RETREAT"
+	stateStartTime = tick()
+	local away = root and targetPos and (root.Position - targetPos) or Vector3.new(0, 0, 1)
+	if away.Magnitude < 0.1 then
+		away = Vector3.new(0, 0, 1)
+	end
+	local upBias = overheadStrikeEnabled and 0.65 or 0.35
+	retreatDir = (away.Unit + Vector3.new(0, upBias, 0)).Unit
+	setStatus("Fail - Uzaklasiyor")
+end
+
+local function refreshUI()
+	espBtn.Text = espEnabled and "Nape ESP: ACIK" or "Nape ESP: KAPALI"
+	espBtn.BackgroundColor3 = espEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(75, 78, 88)
+
+	autoBtn.Text = autoEnabled and "Oto Kesme: ACIK" or "Oto Kesme: KAPALI"
+	autoBtn.BackgroundColor3 = autoEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(165, 45, 45)
+
+	nineBtn.Text = nineTitansWeakSpotEnabled and "9 Titan Zayif Nokta: ACIK" or "9 Titan Zayif Nokta: KAPALI"
+	nineBtn.BackgroundColor3 = nineTitansWeakSpotEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(75, 78, 88)
+
+	reloadBtn.Text = autoReloadBladesEnabled and "Oto Kilic Yenile: ACIK" or "Oto Kilic Yenile: KAPALI"
+	reloadBtn.BackgroundColor3 = autoReloadBladesEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(75, 78, 88)
+
+	respawnBtn.Text = autoRespawnEnabled and "Oto Yeniden Baslat: ACIK" or "Oto Yeniden Baslat: KAPALI"
+	respawnBtn.BackgroundColor3 = autoRespawnEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(75, 78, 88)
+
+	overheadBtn.Text = overheadStrikeEnabled and "Ustten Saldiri: ACIK" or "Ustten Saldiri: KAPALI"
+	overheadBtn.BackgroundColor3 = overheadStrikeEnabled and Color3.fromRGB(46, 125, 50) or Color3.fromRGB(75, 78, 88)
+
+	reachedOverhead = false
+	outOfBladesSince = nil
+	currentAttackPart = nil
+
+	if not autoEnabled then
+		releaseHooks()
+		clearKillCheck()
+		setNoClip(player.Character, false)
+		state = "HOOK_NAPE"
+		currentTargetNape = nil
+		currentAttackPart = nil
+		currentTitanModel = nil
+		wasGrabbedLastFrame = false
+		setStatus("Oto Kesme Kapali")
+	else
+		state = "HOOK_NAPE"
+		stateStartTime = tick()
+		hooksAttached = false
+		clearKillCheck()
+		setStatus("Hedef Araniyor...")
+	end
+end
+
+espBtn.MouseButton1Click:Connect(function()
+	espEnabled = not espEnabled
+	refreshUI()
+end)
+
+autoBtn.MouseButton1Click:Connect(function()
+	autoEnabled = not autoEnabled
+	refreshUI()
+end)
+
+nineBtn.MouseButton1Click:Connect(function()
+	nineTitansWeakSpotEnabled = not nineTitansWeakSpotEnabled
+	currentAttackPart = nil
+	refreshUI()
+end)
+
+reloadBtn.MouseButton1Click:Connect(function()
+	autoReloadBladesEnabled = not autoReloadBladesEnabled
+	refreshUI()
+end)
+
+respawnBtn.MouseButton1Click:Connect(function()
+	autoRespawnEnabled = not autoRespawnEnabled
+	refreshUI()
+end)
+
+overheadBtn.MouseButton1Click:Connect(function()
+	overheadStrikeEnabled = not overheadStrikeEnabled
+	refreshUI()
+end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == TOGGLE_KEY then
+		autoEnabled = not autoEnabled
+		refreshUI()
+	end
+end)
+
+local function bindCharacter(char)
+	if not char then return end
+	resetCombatState()
+	registerAutoExec(true)
+	if autoEnabled then
+		setStatus("Yeni Karakter - Hedef Araniyor")
+	end
+end
+
+if player.Character then
+	bindCharacter(player.Character)
+end
+player.CharacterAdded:Connect(function(newChar)
+	camera = Workspace.CurrentCamera
+	bindCharacter(newChar)
+end)
+
+-- KILIC DAYANIKLILIK / KIRILMA KONTROLU, R YENILEME VE USTTEN YENIDEN DOLDURMA
+local function isBladeToolName(nameStr)
+	local n = string.lower(tostring(nameStr or ""))
+	return string.find(n, "sword")
+		or string.find(n, "blade")
+		or string.find(n, "kilic")
+		or string.find(n, "kılıç")
+		or string.find(n, "odm")
+		or string.find(n, "gear")
+		or string.find(n, "saber")
+		or string.find(n, "katana")
+end
+
+local function isSingleBladeUsable(tool)
+	if not tool or not tool:IsA("Tool") then return false end
+
+	for _, obj in ipairs(tool:GetDescendants()) do
+		if obj:IsA("BoolValue") then
+			local n = string.lower(obj.Name)
+			if (string.find(n, "broken") or string.find(n, "kirik") or string.find(n, "empty") or string.find(n, "destroyed")) and obj.Value == true then
+				return false
+			end
+		elseif obj:IsA("IntValue") or obj:IsA("NumberValue") then
+			local n = string.lower(obj.Name)
+			if string.find(n, "durability")
+				or string.find(n, "blade")
+				or string.find(n, "uses")
+				or string.find(n, "charge")
+				or string.find(n, "count")
+				or string.find(n, "ammo")
+				or string.find(n, "health")
+				or string.find(n, "hp") then
+				if obj.Value <= 0 then
+					return false
+				end
+			end
+		end
+	end
+
+	local okAttr, attrs = pcall(function() return tool:GetAttributes() end)
+	if okAttr and typeof(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			local lk = string.lower(tostring(k))
+			if typeof(v) == "boolean" and (string.find(lk, "broken") or string.find(lk, "empty")) and v == true then
+				return false
+			elseif typeof(v) == "number" and (string.find(lk, "durability") or string.find(lk, "blade") or string.find(lk, "uses") or string.find(lk, "charge") or string.find(lk, "ammo")) then
+				if v <= 0 then
+					return false
+				end
+			end
+		end
+	end
+
+	local hasBladePart = false
+	local hasVisibleBladePart = false
+	for _, obj in ipairs(tool:GetDescendants()) do
+		if obj:IsA("BasePart") then
+			local pn = string.lower(obj.Name)
+			if string.find(pn, "blade") or string.find(pn, "edge") or string.find(pn, "bicak") then
+				hasBladePart = true
+				if obj.Transparency < 0.95 then
+					hasVisibleBladePart = true
+				end
+			end
+		end
+	end
+	if hasBladePart and not hasVisibleBladePart then
+		return false
+	end
+
+	return true
+end
+
+local function checkInventoryBlades(char)
+	local now = tick()
+	if (now - lastBladeCheck) < BLADE_CHECK_INTERVAL then
+		return cachedHasBlade, cachedUsableTool
+	end
+	lastBladeCheck = now
+
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	local bladeTools = {}
+	local usableTools = {}
+
+	if char then
+		for _, item in ipairs(char:GetChildren()) do
+			if item:IsA("Tool") and (isBladeToolName(item.Name) or #bladeTools == 0) then
+				table.insert(bladeTools, item)
+				if isSingleBladeUsable(item) then
+					table.insert(usableTools, item)
+				end
+			end
+		end
+	end
+
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") and isBladeToolName(item.Name) then
+				table.insert(bladeTools, item)
+				if isSingleBladeUsable(item) then
+					table.insert(usableTools, item)
+				end
+			end
+		end
+	end
+
+	for _, container in ipairs({ player, char }) do
+		if container then
+			for _, obj in ipairs(container:GetDescendants()) do
+				if obj:IsA("IntValue") or obj:IsA("NumberValue") then
+					local n = string.lower(obj.Name)
+					if (n == "blades" or n == "swords" or n == "bladecount" or n == "durability") and obj.Value <= 0 then
+						cachedHasBlade = false
+						cachedUsableTool = nil
+						return false, nil
+					end
+				end
+			end
+		end
+	end
+
+	if #usableTools > 0 then
+		cachedHasBlade = true
+		cachedUsableTool = usableTools[1]
+		return true, usableTools[1]
+	end
+
+	if #bladeTools == 0 then
+		cachedHasBlade = true
+		cachedUsableTool = nil
+		return true, nil
+	end
+
+	cachedHasBlade = false
+	cachedUsableTool = nil
+	return false, nil
+end
+
+local function triggerTopRefill(char)
+	local now = tick()
+	if (now - lastTopRefillTime) < TOP_REFILL_INTERVAL then return end
+	lastTopRefillTime = now
+	setStatus("Kiliclar Bitti - Ustten Dolduruluyor")
+
+	for _, rootObj in ipairs({ ReplicatedStorage, Workspace, char, player:FindFirstChildOfClass("Backpack") }) do
+		if rootObj then
+			for _, desc in ipairs(rootObj:GetDescendants()) do
+				if desc:IsA("RemoteEvent") then
+					local n = string.lower(desc.Name)
+					if string.find(n, "resupply")
+						or string.find(n, "refill")
+						or string.find(n, "restock")
+						or string.find(n, "reloadall")
+						or string.find(n, "fullreload")
+						or string.find(n, "tank")
+						or string.find(n, "supply")
+						or string.find(n, "blade")
+						or string.find(n, "sword") then
+						pcall(function()
+							desc:FireServer()
+						end)
+					end
+				elseif desc:IsA("RemoteFunction") then
+					local n = string.lower(desc.Name)
+					if string.find(n, "resupply")
+						or string.find(n, "refill")
+						or string.find(n, "restock")
+						or string.find(n, "supply")
+						or string.find(n, "blade") then
+						pcall(function()
+							desc:InvokeServer()
+						end)
+					end
+				end
+			end
+		end
+	end
+
+	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
+	if pGui then
+		for _, obj in ipairs(pGui:GetDescendants()) do
+			if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and obj.Visible then
+				local combined = string.lower(obj.Name .. " " .. (obj:IsA("TextButton") and (obj.Text or "") or ""))
+				if string.find(combined, "resupply")
+					or string.find(combined, "refill")
+					or string.find(combined, "restock")
+					or string.find(combined, "supply")
+					or string.find(combined, "doldur")
+					or string.find(combined, "yenile") then
+					pcall(function()
+						if typeof(firesignal) == "function" then
+							firesignal(obj.MouseButton1Click)
+							firesignal(obj.Activated)
+						end
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function performBladeReload(char, hum)
+	clearKillCheck()
+	local now = tick()
+	if not outOfBladesSince then
+		outOfBladesSince = now
+	end
+
+	if (now - outOfBladesSince) < REFILL_ESCALATION_DELAY then
+		setStatus("Kiliclar Kirildi - R Ile Yenileniyor")
+		if (now - lastBladeReloadTime) >= BLADE_RELOAD_INTERVAL then
+			lastBladeReloadTime = now
+			pressKeyOnce(BLADE_RELOAD_KEY, 0.06)
+		end
+	else
+		triggerTopRefill(char)
+	end
+
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack and hum then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") and isBladeToolName(item.Name) and isSingleBladeUsable(item) then
+				pcall(function()
+					hum:EquipTool(item)
+				end)
+				break
+			end
+		end
+	end
+end
+
+local function isNapeAlive(nape)
+	if not nape or not nape.Parent then return false end
+	local meta = napeMetaMap[nape]
+	local hum = meta and meta.hum
+	if not hum or not hum.Parent then
+		local model = nape:FindFirstAncestorOfClass("Model")
+		hum = model and model:FindFirstChildOfClass("Humanoid")
+		if meta then meta.hum = hum end
+	end
+	return hum ~= nil and hum.Health > 0
+end
+
+local function setESP(nape, targeted, isNineTitan)
+	if not nape or not nape.Parent then return end
+	pcall(function()
+		local hl = nape:FindFirstChild("ExecNapeHL")
+		if not espEnabled then
+			if hl and hl.Enabled then hl.Enabled = false end
+			return
+		end
+		if not hl then
+			hl = Instance.new("Highlight")
+			hl.Name = "ExecNapeHL"
+			hl.FillTransparency = 0.35
+			hl.OutlineColor = Color3.new(1, 1, 1)
+			hl.Parent = nape
+		end
+		local desiredColor = targeted and Color3.fromRGB(255, 25, 25)
+			or (isNineTitan and Color3.fromRGB(255, 195, 0) or Color3.fromRGB(255, 145, 0))
+		if hl.FillColor ~= desiredColor then
+			hl.FillColor = desiredColor
+		end
+		if not hl.Enabled then
+			hl.Enabled = true
+		end
+	end)
+end
+
+local function scanNapes()
+	table.clear(cachedNapes)
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name == NAPE_PART_NAME then
+			local model = obj:FindFirstAncestorOfClass("Model")
+			local hum = model and model:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				local isNine, label = detectNineTitanType(model)
+				napeMetaMap[obj] = {
+					model = model,
+					hum = hum,
+					isNineTitan = isNine,
+					titanLabel = label,
+				}
+				table.insert(cachedNapes, obj)
+			else
+				napeMetaMap[obj] = nil
+				local hl = obj:FindFirstChild("ExecNapeHL")
+				if hl then hl.Enabled = false end
+			end
+		end
+	end
+end
+
+local function countAliveTitans()
+	local alive = 0
+	for _, nape in ipairs(cachedNapes) do
+		if isNapeAlive(nape) then
+			alive += 1
+		end
+	end
+	return alive
+end
+
+local function findNearestNape(fromPos)
+	local now = tick()
+	if (now - lastScan) >= SCAN_INTERVAL then
+		lastScan = now
+		scanNapes()
+	end
+
+	local bestNape = nil
+	local bestDist = math.huge
+
+	for i = #cachedNapes, 1, -1 do
+		local nape = cachedNapes[i]
+		if isNapeAlive(nape) then
+			local meta = napeMetaMap[nape]
+			setESP(nape, false, meta and meta.isNineTitan)
+			local d = (fromPos - nape.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestNape = nape
+			end
+		else
+			napeMetaMap[nape] = nil
+			local hl = nape and nape:FindFirstChild("ExecNapeHL")
+			if hl then hl.Enabled = false end
+			table.remove(cachedNapes, i)
+		end
+	end
+
+	return bestNape, bestDist
+end
+
+local function getActiveEscapeKeyFromGui()
+	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
+	if not pGui then return nil end
+
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if not obj:IsDescendantOf(gui) and (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible then
+			local txt = string.gsub(obj.Text or "", "%s+", "")
+			if #txt == 1 then
+				local upper = string.upper(txt)
+				if string.match(upper, "^[A-Z]$") then
+					local okEnum, keyEnum = pcall(function()
+						return Enum.KeyCode[upper]
+					end)
+					if okEnum and keyEnum then
+						return keyEnum
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function isPlayerGrabbed(char, root, hum)
+	local now = tick()
+	if (now - lastGrabCheck) < GRAB_CHECK_INTERVAL then
+		return cachedGrabbedState
+	end
+	lastGrabCheck = now
+
+	if hum and (hum.PlatformStand or hum.Sit or hum.WalkSpeed == 0) then
+		cachedGrabbedState = true
+		return true
+	end
+	if root and root.Anchored then
+		cachedGrabbedState = true
+		return true
+	end
+
+	for _, obj in ipairs(char:GetDescendants()) do
+		if obj:IsA("Weld") or obj:IsA("WeldConstraint") or obj:IsA("Motor6D") then
+			local ok, isExternal = pcall(function()
+				local p0, p1 = obj.Part0, obj.Part1
+				return (p0 and not p0:IsDescendantOf(char)) or (p1 and not p1:IsDescendantOf(char))
+			end)
+			if ok and isExternal then
+				cachedGrabbedState = true
+				return true
+			end
+		elseif obj:IsA("AlignPosition") or obj:IsA("RopeConstraint") or obj:IsA("BallSocketConstraint") then
+			local ok, isExternal = pcall(function()
+				local a0, a1 = obj.Attachment0, obj.Attachment1
+				return (a0 and not a0:IsDescendantOf(char)) or (a1 and not a1:IsDescendantOf(char))
+			end)
+			if ok and isExternal then
+				cachedGrabbedState = true
+				return true
+			end
+		elseif obj:IsA("BoolValue") then
+			local n = string.lower(obj.Name)
+			if (string.find(n, "grab") or string.find(n, "caught") or string.find(n, "held") or string.find(n, "stun")) and obj.Value == true then
+				cachedGrabbedState = true
+				return true
+			end
+		elseif obj:IsA("ObjectValue") then
+			local n = string.lower(obj.Name)
+			if (string.find(n, "grab") or string.find(n, "holder") or string.find(n, "target")) and obj.Value ~= nil then
+				cachedGrabbedState = true
+				return true
+			end
+		end
+	end
+
+	if currentTargetNape and currentTargetNape.Parent then
+		local meta = napeMetaMap[currentTargetNape]
+		local titanModel = meta and meta.model or currentTargetNape:FindFirstAncestorOfClass("Model")
+		if titanModel then
+			for _, obj in ipairs(titanModel:GetDescendants()) do
+				if obj:IsA("Weld") or obj:IsA("WeldConstraint") then
+					local ok, holdsChar = pcall(function()
+						local p0, p1 = obj.Part0, obj.Part1
+						return (p0 and p0:IsDescendantOf(char)) or (p1 and p1:IsDescendantOf(char))
+					end)
+					if ok and holdsChar then
+						cachedGrabbedState = true
+						return true
+					end
+				elseif obj:IsA("ObjectValue") and obj.Value == char then
+					cachedGrabbedState = true
+					return true
+				end
+			end
+		end
+	end
+
+	cachedGrabbedState = false
+	return false
+end
+
+local function handleGrabbedState(char, root)
+	releaseHooks()
+	clearKillCheck()
+	reachedOverhead = false
+	setNoClip(char, false)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	setStatus("Tutuldu - Kurtuluyor")
+
+	local now = tick()
+	if (now - lastGrabKeyPress) < ESCAPE_INTERVAL then return end
+	lastGrabKeyPress = now
+
+	local uiKey = getActiveEscapeKeyFromGui()
+	if uiKey then
+		pressKeyOnce(uiKey, ESCAPE_HOLD_TIME)
+	else
+		local fallbackKey = (math.floor(now / ESCAPE_INTERVAL) % 2 == 0) and Enum.KeyCode.E or Enum.KeyCode.Space
+		pressKeyOnce(fallbackKey, ESCAPE_HOLD_TIME)
+	end
+end
+
+local function trySmartHook(targetPos, dist)
+	if dist < MIN_HOOK_DISTANCE or dist > MAX_HOOK_DISTANCE then
+		releaseHooks()
+		return
+	end
+
+	camera = Workspace.CurrentCamera
+	if camera then
+		local toTarget = (targetPos - camera.CFrame.Position).Unit
+		if camera.CFrame.LookVector:Dot(toTarget) < 0.72 then
+			return
+		end
+	end
+
+	local now = tick()
+	if (now - lastHookTime) < HOOK_COOLDOWN then return end
+	lastHookTime = now
+	hooksAttached = true
+
+	pressKeyOnce(Enum.KeyCode.Q, 0.14)
+	pressKeyOnce(Enum.KeyCode.E, 0.14)
+end
+
+local function performM1(char, targetPart, isWeakSpot)
+	if isWeakSpot then
+		waitingKillCheck = false
+		setStatus("Zayif Nokta: " .. tostring(targetPart and targetPart.Name or "Nokta"))
+	else
+		scanNapes()
+		aliveCountBeforeM1 = countAliveTitans()
+		waitingKillCheck = true
+		m1FiredAt = tick()
+		setStatus("M1 Atildi - Kontrol")
+	end
+
+	local tool = char:FindFirstChildOfClass("Tool")
+	if tool then
+		pcall(function() tool:Activate() end)
+		if typeof(firetouchinterest) == "function" then
+			for _, part in ipairs(tool:GetDescendants()) do
+				if part:IsA("BasePart") then
+					pcall(function()
+						firetouchinterest(part, targetPart, 0)
+						firetouchinterest(part, targetPart, 1)
+					end)
+				end
+			end
+		end
+		for _, desc in ipairs(tool:GetDescendants()) do
+			if desc:IsA("RemoteEvent") then
+				local n = string.lower(desc.Name)
+				if string.find(n, "m1") or string.find(n, "hit") or string.find(n, "slash") or string.find(n, "swing") or string.find(n, "atk") or string.find(n, "attack") or string.find(n, "damage") then
+					pcall(function() desc:FireServer(targetPart, targetPart.Position) end)
+				end
+			end
+		end
+	end
+
+	pcall(function()
+		if typeof(mouse1click) == "function" then
+			mouse1click()
+		elseif VirtualInputManager then
+			local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+			local cx, cy = vp.X * 0.5, vp.Y * 0.5
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+			task.delay(0.04, function()
+				pcall(function() VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
+			end)
+		end
+	end)
+
+	local slashEv = ReplicatedStorage:FindFirstChild("TitanSlashEvent")
+	if slashEv and slashEv:IsA("RemoteEvent") then
+		pcall(function() slashEv:FireServer(targetPart, tool) end)
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	local ok, err = pcall(function()
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+		if not root or not hum or hum.Health <= 0 then
+			if autoEnabled and autoRespawnEnabled then
+				if not deadSince then
+					deadSince = tick()
+				end
+				triggerMobileRespawn()
+			end
+			return
+		end
+
+		deadSince = nil
+
+		local nearestNape = findNearestNape(root.Position)
+		if not isNapeAlive(currentTargetNape) then
+			releaseHooks()
+			clearKillCheck()
+			reachedOverhead = false
+			currentAttackPart = nil
+			currentTargetNape = nearestNape
+			currentTitanModel = currentTargetNape and (napeMetaMap[currentTargetNape] and napeMetaMap[currentTargetNape].model or currentTargetNape:FindFirstAncestorOfClass("Model")) or nil
+			state = "HOOK_NAPE"
+			stateStartTime = tick()
+		end
+
+		local meta = currentTargetNape and napeMetaMap[currentTargetNape]
+		local isNineTitan = meta and meta.isNineTitan or false
+		local titanLabel = (meta and meta.titanLabel and #meta.titanLabel > 0) and meta.titanLabel or "9-Titan"
+
+		if currentTargetNape and espEnabled then
+			setESP(currentTargetNape, true, isNineTitan)
+		end
+
+		if not autoEnabled or not currentTargetNape then
+			releaseHooks()
+			clearKillCheck()
+			reachedOverhead = false
+			setNoClip(char, false)
+			wasGrabbedLastFrame = false
+			return
+		end
+
+		if autoEscapeEnabled and isPlayerGrabbed(char, root, hum) then
+			wasGrabbedLastFrame = true
+			handleGrabbedState(char, root)
+			return
+		elseif wasGrabbedLastFrame then
+			wasGrabbedLastFrame = false
+			enterRetreat(root, currentTargetNape.Position)
+			return
+		end
+
+		setNoClip(char, true)
+
+		if autoReloadBladesEnabled then
+			local hasBlade, nextUsableTool = checkInventoryBlades(char)
+			if not hasBlade then
+				releaseHooks()
+				local safeHoverPos = currentTargetNape.Position + Vector3.new(0, 60, 0)
+				local toSafe = safeHoverPos - root.Position
+				if toSafe.Magnitude > 3 then
+					root.AssemblyLinearVelocity = toSafe.Unit * PULL_SPEED
+				else
+					root.AssemblyLinearVelocity = Vector3.zero
+				end
+				performBladeReload(char, hum)
+				return
+			else
+				outOfBladesSince = nil
+				if nextUsableTool and nextUsableTool.Parent ~= char then
+					pcall(function() hum:EquipTool(nextUsableTool) end)
+				end
+			end
+		else
+			outOfBladesSince = nil
+		end
+
+		local now = tick()
+
+		local activeTargetPart = currentTargetNape
+		local attackingWeakSpot = false
+
+		if nineTitansWeakSpotEnabled and isNineTitan and currentTitanModel then
+			if not currentAttackPart or not currentAttackPart.Parent or not isWeakSpotPart(currentAttackPart) then
+				if currentAttackPart then
+					clearedWeakSpots[currentAttackPart] = true
+				end
+				currentAttackPart = findNextWeakSpot(currentTitanModel, root.Position)
+			end
+			if currentAttackPart and currentAttackPart.Parent then
+				activeTargetPart = currentAttackPart
+				attackingWeakSpot = true
+			end
+		else
+			currentAttackPart = nil
+		end
+
+		local targetPos = activeTargetPart.Position
+		local dist = (targetPos - root.Position).Magnitude
+
+		if waitingKillCheck and not attackingWeakSpot then
+			scanNapes()
+			local aliveNow = countAliveTitans()
+			if aliveNow < aliveCountBeforeM1 or not isNapeAlive(currentTargetNape) then
+				clearKillCheck()
+				reachedOverhead = false
+				currentAttackPart = nil
+				currentTargetNape = findNearestNape(root.Position)
+				currentTitanModel = currentTargetNape and (napeMetaMap[currentTargetNape] and napeMetaMap[currentTargetNape].model or currentTargetNape:FindFirstAncestorOfClass("Model")) or nil
+				state = "HOOK_NAPE"
+				stateStartTime = now
+				setStatus("Kesildi - Yeni Hedef")
+				return
+			elseif (now - m1FiredAt) >= FAIL_CHECK_WINDOW then
+				clearKillCheck()
+				enterRetreat(root, targetPos)
+				return
+			end
+		end
+
+		if state == "RETREAT" then
+			releaseHooks()
+			root.AssemblyLinearVelocity = retreatDir * RETREAT_SPEED
+			if (now - stateStartTime) >= RETREAT_DURATION then
+				reachedOverhead = false
+				state = "HOOK_NAPE"
+				stateStartTime = now
+				setStatus("Hedefe Donuluyor")
+			end
+			return
+		end
+
+		local aimPos = targetPos + (-activeTargetPart.CFrame.LookVector * 2)
+		if overheadStrikeEnabled then
+			local overheadPos = aimPos + Vector3.new(0, OVERHEAD_HEIGHT, 0)
+			if not reachedOverhead then
+				setStatus("100-150 Stud Yukari Cikiyor")
+				if (overheadPos - root.Position).Magnitude <= OVERHEAD_REACH_DIST then
+					reachedOverhead = true
+				else
+					aimPos = overheadPos
+				end
+			else
+				setStatus(attackingWeakSpot and (titanLabel .. ": Zayif Nokta") or "Ustten Enseye Iniyor")
+			end
+		else
+			if attackingWeakSpot then
+				setStatus(titanLabel .. " Zayif Nokta: " .. activeTargetPart.Name)
+			else
+				setStatus("Ense Hedefleniyor")
+			end
+		end
+
+		local toGoal = aimPos - root.Position
+
+		root.CFrame = CFrame.lookAt(root.Position, targetPos)
+		camera = Workspace.CurrentCamera
+		if camera then
+			camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPos)
+		end
+
+		trySmartHook(targetPos, dist)
+
+		if toGoal.Magnitude > 1.5 then
+			root.AssemblyLinearVelocity = toGoal.Unit * PULL_SPEED
+		else
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+
+		local canStrikeByMode = (not overheadStrikeEnabled) or reachedOverhead
+		if canStrikeByMode and dist <= STRIKE_DISTANCE and (now - lastAttackTime) >= ATTACK_DELAY and not waitingKillCheck then
+			lastAttackTime = now
+			performM1(char, activeTargetPart, attackingWeakSpot)
+			if attackingWeakSpot then
+				task.delay(0.18, function()
+					if activeTargetPart then
+						clearedWeakSpots[activeTargetPart] = true
+					end
+					if currentAttackPart == activeTargetPart then
+						currentAttackPart = nil
+					end
+				end)
+			end
+		end
+	end)
+
+	if not ok then
+		warn("[TitanExec v17 Mobile] Hata:", err)
+		setStatus("Hata: Console'a bak")
+	end
+end)
+
+print("[TitanExec v17 Mobile] Yuklendi.")

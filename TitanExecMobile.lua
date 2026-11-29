@@ -3,7 +3,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
 
 local VirtualInputManager = nil
 pcall(function()
@@ -12,24 +12,6 @@ end)
 
 local player = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
-
--- Kaynak kodunu bellekte sakla (Auto Execute / queue_on_teleport icin)
-pcall(function()
-	if typeof(getgenv) == "function" then
-		local env = getgenv()
-		if typeof(env.TITAN_EXEC_SOURCE) ~= "string" or #env.TITAN_EXEC_SOURCE < 50 then
-			if typeof(readfile) == "function" then
-				for _, p in ipairs({ "TitanExecMobile.lua", "titanexecmobile.lua", "TitanExec.lua", "autoexec/TitanExecMobile.lua" }) do
-					local okR, src = pcall(readfile, p)
-					if okR and typeof(src) == "string" and #src > 50 then
-						env.TITAN_EXEC_SOURCE = src
-						break
-					end
-				end
-			end
-		end
-	end
-end)
 
 -- Ayarlar
 local NAPE_PART_NAME = "Nape"
@@ -54,7 +36,7 @@ local OVERHEAD_REACH_DIST = 22
 local BLADE_RELOAD_INTERVAL = 0.45
 local REFILL_ESCALATION_DELAY = 1.60
 local TOP_REFILL_INTERVAL = 0.75
-local RESPAWN_CHECK_INTERVAL = 0.85
+local RESPAWN_CHECK_INTERVAL = 0.65
 local BLADE_RELOAD_KEY = Enum.KeyCode.R
 local TOGGLE_KEY = Enum.KeyCode.G
 
@@ -65,7 +47,6 @@ local overheadStrikeEnabled = false
 local nineTitansWeakSpotEnabled = true
 local autoReloadBladesEnabled = true
 local autoRespawnEnabled = true
-local autoExecQueued = false
 
 local state = "HOOK_NAPE"
 local currentTargetNape = nil
@@ -278,73 +259,97 @@ local function setStatus(txt)
 	end)
 end
 
--- MOBIL AUTO EXECUTE (queue_on_teleport)
-local function getQueueTeleportFn()
-	local candidates = {
-		queue_on_teleport,
-		queueteleport,
-		queueonteleport,
-		syn and syn.queue_on_teleport,
-		fluxus and fluxus.queue_on_teleport,
-		krnl and krnl.queue_on_teleport,
-		delta and delta.queue_on_teleport,
-		arceus and arceus.queue_on_teleport,
-		codex and codex.queue_on_teleport,
-	}
-	for _, fn in ipairs(candidates) do
-		if typeof(fn) == "function" then
-			return fn
-		end
-	end
-	return nil
-end
-
-local function registerAutoExec(force)
-	if autoExecQueued and not force then return end
-	local queueFn = getQueueTeleportFn()
-	if not queueFn then return end
+-- MOBIL GUI BUTON TETIKLEYICI
+local function forceTapGuiButton(btn)
+	if not btn then return end
+	local firedAny = false
 
 	pcall(function()
-		local payload = nil
-		if typeof(getgenv) == "function" then
-			local env = getgenv()
-			if typeof(env.TITAN_EXEC_SOURCE) == "string" and #env.TITAN_EXEC_SOURCE > 50 then
-				payload = env.TITAN_EXEC_SOURCE
-			end
-		end
-
-		if not payload and typeof(readfile) == "function" then
-			for _, filePath in ipairs({ "TitanExecMobile.lua", "titanexecmobile.lua", "TitanExec.lua", "autoexec/TitanExecMobile.lua" }) do
-				local okRead, content = pcall(readfile, filePath)
-				if okRead and typeof(content) == "string" and #content > 50 then
-					payload = content
-					break
-				end
-			end
-		end
-
-		if payload then
-			queueFn(payload)
-			autoExecQueued = true
-		else
-			queueFn([[
-				task.wait(1)
-				if typeof(getgenv) == "function" and typeof(getgenv().TITAN_EXEC_SOURCE) == "string" then
-					local fn = loadstring(getgenv().TITAN_EXEC_SOURCE)
-					if typeof(fn) == "function" then fn() end
-				end
-			]])
-			autoExecQueued = true
+		if typeof(firesignal) == "function" then
+			firesignal(btn.Activated)
+			firesignal(btn.MouseButton1Click)
+			firesignal(btn.MouseButton1Down)
+			firesignal(btn.MouseButton1Up)
+			firedAny = true
 		end
 	end)
+
+	pcall(function()
+		if typeof(getconnections) == "function" then
+			for _, ev in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Down }) do
+				local okC, conns = pcall(getconnections, ev)
+				if okC and typeof(conns) == "table" then
+					for _, conn in ipairs(conns) do
+						pcall(function()
+							if typeof(conn.Fire) == "function" then
+								conn:Fire()
+							elseif typeof(conn.Function) == "function" then
+								conn.Function()
+							end
+						end)
+						firedAny = true
+					end
+				end
+			end
+		end
+	end)
+
+	if not firedAny and VirtualInputManager then
+		pcall(function()
+			local inset = GuiService:GetGuiInset()
+			local cx = btn.AbsolutePosition.X + (btn.AbsoluteSize.X * 0.5)
+			local cy = btn.AbsolutePosition.Y + (btn.AbsoluteSize.Y * 0.5) + inset.Y
+			VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.Begin.Value, cx, cy)
+			task.delay(0.05, function()
+				pcall(function()
+					VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.End.Value, cx, cy)
+				end)
+			end)
+		end)
+	end
 end
 
-registerAutoExec(true)
-pcall(function()
-	player.OnTeleport:Connect(function()
-		registerAutoExec(true)
-	end)
-end)
+local function isRespawnUiCandidate(obj)
+	if not obj or not (obj:IsA("TextButton") or obj:IsA("ImageButton")) then
+		return false
+	end
+	if obj:IsDescendantOf(gui) then
+		return false
+	end
+
+	-- Ebeveynlerinden biri Visible=false ise de buton ekranda gorunmuyor olabilir
+	local cur = obj
+	while cur and cur ~= game do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		if cur:IsA("ScreenGui") and not cur.Enabled then
+			return false
+		end
+		cur = cur.Parent
+	end
+
+	local rawText = obj:IsA("TextButton") and (obj.Text or "") or ""
+	local combined = string.lower(obj.Name .. " " .. rawText)
+
+	for _, child in ipairs(obj:GetDescendants()) do
+		if child:IsA("TextLabel") then
+			combined = combined .. " " .. string.lower(child.Text or "")
+		end
+	end
+
+	return string.find(combined, "respawn")
+		or string.find(combined, "deploy")
+		or string.find(combined, "spawn")
+		or string.find(combined, "restart")
+		or string.find(combined, "retry")
+		or string.find(combined, "play")
+		or string.find(combined, "yeniden")
+		or string.find(combined, "dog")
+		or string.find(combined, "doğ")
+		or string.find(combined, "basla")
+		or string.find(combined, "başla")
+end
 
 -- MOBIL YENIDEN BASLATMA (Respawn / Deploy / Reset)
 local function triggerMobileRespawn()
@@ -353,27 +358,13 @@ local function triggerMobileRespawn()
 	lastRespawnAttempt = now
 	setStatus("Mobil Yeniden Baslatiliyor...")
 
+	local tappedAnyButton = false
 	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
 	if pGui then
 		for _, obj in ipairs(pGui:GetDescendants()) do
-			if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and obj.Visible then
-				local combined = string.lower(obj.Name .. " " .. (obj:IsA("TextButton") and (obj.Text or "") or ""))
-				if string.find(combined, "respawn")
-					or string.find(combined, "deploy")
-					or string.find(combined, "spawn")
-					or string.find(combined, "restart")
-					or string.find(combined, "retry")
-					or string.find(combined, "play")
-					or string.find(combined, "yeniden")
-					or string.find(combined, "dog")
-					or string.find(combined, "doğ") then
-					pcall(function()
-						if typeof(firesignal) == "function" then
-							firesignal(obj.MouseButton1Click)
-							firesignal(obj.Activated)
-						end
-					end)
-				end
+			if isRespawnUiCandidate(obj) then
+				forceTapGuiButton(obj)
+				tappedAnyButton = true
 			end
 		end
 	end
@@ -391,8 +382,8 @@ local function triggerMobileRespawn()
 		end
 	end
 
-	-- Karakter olu durumda bir sure beklerse BreakJoints ile yeniden dogmayi tetikle
-	if deadSince and (now - deadSince) >= 2.2 then
+	-- Ekranda tiklanabilir buton yoksa ve karakter olu bekliyorsa yeniden dogmayi tetikle
+	if not tappedAnyButton and deadSince and (now - deadSince) >= 1.6 then
 		local char = player.Character
 		if char then
 			pcall(function()
@@ -676,6 +667,10 @@ end)
 respawnBtn.MouseButton1Click:Connect(function()
 	autoRespawnEnabled = not autoRespawnEnabled
 	refreshUI()
+	if autoRespawnEnabled then
+		lastRespawnAttempt = 0
+		triggerMobileRespawn()
+	end
 end)
 
 overheadBtn.MouseButton1Click:Connect(function()
@@ -694,7 +689,6 @@ end)
 local function bindCharacter(char)
 	if not char then return end
 	resetCombatState()
-	registerAutoExec(true)
 	if autoEnabled then
 		setStatus("Yeni Karakter - Hedef Araniyor")
 	end
@@ -897,12 +891,7 @@ local function triggerTopRefill(char)
 					or string.find(combined, "supply")
 					or string.find(combined, "doldur")
 					or string.find(combined, "yenile") then
-					pcall(function()
-						if typeof(firesignal) == "function" then
-							firesignal(obj.MouseButton1Click)
-							firesignal(obj.Activated)
-						end
-					end)
+					forceTapGuiButton(obj)
 				end
 			end
 		end

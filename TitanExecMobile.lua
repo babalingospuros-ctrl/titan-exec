@@ -36,15 +36,16 @@ local OVERHEAD_REACH_DIST = 22
 local BLADE_RELOAD_INTERVAL = 0.45
 local REFILL_ESCALATION_DELAY = 1.60
 local TOP_REFILL_INTERVAL = 0.75
-local RESPAWN_CHECK_INTERVAL = 0.65
+local RESPAWN_CHECK_INTERVAL = 0.55
 local BLADE_RELOAD_KEY = Enum.KeyCode.R
 local TOGGLE_KEY = Enum.KeyCode.G
 
+-- Acilis Ayarlari (Istenenler Acik, Digerleri Kapali)
 local espEnabled = true
-local autoEnabled = false
+local autoEnabled = true
 local autoEscapeEnabled = true
-local overheadStrikeEnabled = false
-local nineTitansWeakSpotEnabled = true
+local overheadStrikeEnabled = true
+local nineTitansWeakSpotEnabled = false
 local autoReloadBladesEnabled = true
 local autoRespawnEnabled = true
 
@@ -102,7 +103,7 @@ end
 
 local guiParent = getGuiParent()
 if not guiParent then
-	warn("[TitanExec v17 Mobile] GUI parent bulunamadi.")
+	warn("[TitanExec v18 Mobile] GUI parent bulunamadi.")
 	return
 end
 
@@ -132,7 +133,7 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -16, 0, 20)
 title.Position = UDim2.new(0, 8, 0, 4)
 title.BackgroundTransparency = 1
-title.Text = "TITAN EXEC v17 MOBILE"
+title.Text = "TITAN EXEC v18 MOBILE"
 title.TextColor3 = Color3.fromRGB(245, 245, 250)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 12
@@ -143,7 +144,7 @@ local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 16)
 statusLabel.Position = UDim2.new(0, 8, 0, 22)
 statusLabel.BackgroundTransparency = 1
-statusLabel.Text = "Durum: Hazir (Mobil)"
+statusLabel.Text = "Durum: v18 Hazir (Mobil)"
 statusLabel.TextColor3 = Color3.fromRGB(160, 190, 255)
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 10
@@ -165,11 +166,11 @@ local function makeButton(yPos, text, bgColor, textSize)
 end
 
 local espBtn = makeButton(42, "Nape ESP: ACIK", Color3.fromRGB(46, 125, 50), 11)
-local autoBtn = makeButton(76, "Oto Kesme: KAPALI", Color3.fromRGB(165, 45, 45), 11)
-local nineBtn = makeButton(110, "9 Titan Zayif Nokta: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local autoBtn = makeButton(76, "Oto Kesme: ACIK", Color3.fromRGB(46, 125, 50), 11)
+local nineBtn = makeButton(110, "9 Titan Zayif Nokta: KAPALI", Color3.fromRGB(75, 78, 88), 11)
 local reloadBtn = makeButton(144, "Oto Kilic Yenile: ACIK", Color3.fromRGB(46, 125, 50), 11)
 local respawnBtn = makeButton(178, "Oto Yeniden Baslat: ACIK", Color3.fromRGB(46, 125, 50), 11)
-local overheadBtn = makeButton(212, "Ustten Saldiri: KAPALI", Color3.fromRGB(75, 78, 88), 11)
+local overheadBtn = makeButton(212, "Ustten Saldiri: ACIK", Color3.fromRGB(46, 125, 50), 11)
 
 -- Uçma Hızı Kaydırmalı Slider Bölümü
 local speedLabel = Instance.new("TextLabel")
@@ -317,7 +318,6 @@ local function isRespawnUiCandidate(obj)
 		return false
 	end
 
-	-- Ebeveynlerinden biri Visible=false ise de buton ekranda gorunmuyor olabilir
 	local cur = obj
 	while cur and cur ~= game do
 		if cur:IsA("GuiObject") and not cur.Visible then
@@ -351,22 +351,30 @@ local function isRespawnUiCandidate(obj)
 		or string.find(combined, "başla")
 end
 
--- MOBIL YENIDEN BASLATMA (Respawn / Deploy / Reset)
-local function triggerMobileRespawn()
+local function findVisibleRespawnButtons()
+	local matches = {}
+	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
+	if not pGui then return matches end
+
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if isRespawnUiCandidate(obj) then
+			table.insert(matches, obj)
+		end
+	end
+	return matches
+end
+
+-- MOBIL YENIDEN BASLATMA
+local function triggerMobileRespawn(forceNow)
+	if not autoRespawnEnabled then return end
 	local now = tick()
-	if (now - lastRespawnAttempt) < RESPAWN_CHECK_INTERVAL then return end
+	if not forceNow and (now - lastRespawnAttempt) < RESPAWN_CHECK_INTERVAL then return end
 	lastRespawnAttempt = now
 	setStatus("Mobil Yeniden Baslatiliyor...")
 
-	local tappedAnyButton = false
-	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
-	if pGui then
-		for _, obj in ipairs(pGui:GetDescendants()) do
-			if isRespawnUiCandidate(obj) then
-				forceTapGuiButton(obj)
-				tappedAnyButton = true
-			end
-		end
+	local buttons = findVisibleRespawnButtons()
+	for _, btn in ipairs(buttons) do
+		forceTapGuiButton(btn)
 	end
 
 	for _, rootObj in ipairs({ ReplicatedStorage, player }) do
@@ -382,8 +390,7 @@ local function triggerMobileRespawn()
 		end
 	end
 
-	-- Ekranda tiklanabilir buton yoksa ve karakter olu bekliyorsa yeniden dogmayi tetikle
-	if not tappedAnyButton and deadSince and (now - deadSince) >= 1.6 then
+	if #buttons == 0 and deadSince and (now - deadSince) >= 1.5 then
 		local char = player.Character
 		if char then
 			pcall(function()
@@ -668,8 +675,7 @@ respawnBtn.MouseButton1Click:Connect(function()
 	autoRespawnEnabled = not autoRespawnEnabled
 	refreshUI()
 	if autoRespawnEnabled then
-		lastRespawnAttempt = 0
-		triggerMobileRespawn()
+		triggerMobileRespawn(true)
 	end
 end)
 
@@ -689,6 +695,15 @@ end)
 local function bindCharacter(char)
 	if not char then return end
 	resetCombatState()
+	local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
+	if hum then
+		hum.Died:Connect(function()
+			deadSince = tick()
+			if autoRespawnEnabled then
+				triggerMobileRespawn(true)
+			end
+		end)
+	end
 	if autoEnabled then
 		setStatus("Yeni Karakter - Hedef Araniyor")
 	end
@@ -696,10 +711,25 @@ end
 
 if player.Character then
 	bindCharacter(player.Character)
+else
+	deadSince = tick()
+	task.defer(function()
+		if autoRespawnEnabled then
+			triggerMobileRespawn(true)
+		end
+	end)
 end
+
 player.CharacterAdded:Connect(function(newChar)
 	camera = Workspace.CurrentCamera
 	bindCharacter(newChar)
+end)
+
+player.CharacterRemoving:Connect(function()
+	deadSince = tick()
+	if autoRespawnEnabled then
+		triggerMobileRespawn(true)
+	end
 end)
 
 -- KILIC DAYANIKLILIK / KIRILMA KONTROLU, R YENILEME VE USTTEN YENIDEN DOLDURMA
@@ -1235,17 +1265,28 @@ RunService.Heartbeat:Connect(function()
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 
-		if not root or not hum or hum.Health <= 0 then
-			if autoEnabled and autoRespawnEnabled then
+		if autoRespawnEnabled then
+			local isDeadOrMissing = (not root or not hum or hum.Health <= 0)
+			if isDeadOrMissing then
 				if not deadSince then
 					deadSince = tick()
 				end
-				triggerMobileRespawn()
+				triggerMobileRespawn(false)
+				return
+			else
+				deadSince = nil
+				local visibleBtns = findVisibleRespawnButtons()
+				if #visibleBtns > 0 then
+					triggerMobileRespawn(false)
+				end
 			end
-			return
+		else
+			deadSince = nil
 		end
 
-		deadSince = nil
+		if not root or not hum or hum.Health <= 0 then
+			return
+		end
 
 		local nearestNape = findNearestNape(root.Position)
 		if not isNapeAlive(currentTargetNape) then
@@ -1421,9 +1462,9 @@ RunService.Heartbeat:Connect(function()
 	end)
 
 	if not ok then
-		warn("[TitanExec v17 Mobile] Hata:", err)
+		warn("[TitanExec v18 Mobile] Hata:", err)
 		setStatus("Hata: Console'a bak")
 	end
 end)
 
-print("[TitanExec v17 Mobile] Yuklendi.")
+print("[TitanExec v18 Mobile] Yuklendi.")

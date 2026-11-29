@@ -29,14 +29,16 @@ local FAIL_CHECK_WINDOW = 0.85
 local HOOK_COOLDOWN = 0.85
 local SCAN_INTERVAL = 0.65
 local GRAB_CHECK_INTERVAL = 0.20
-local BLADE_CHECK_INTERVAL = 0.25
-local ESCAPE_INTERVAL = 0.18
+local BLADE_CHECK_INTERVAL = 0.20
+local ESCAPE_INTERVAL = 0.14
 local ESCAPE_HOLD_TIME = 0.045
 local OVERHEAD_HEIGHT = 125
 local OVERHEAD_REACH_DIST = 22
-local BLADE_RELOAD_INTERVAL = 0.45
-local REFILL_ESCALATION_DELAY = 1.60
-local TOP_REFILL_INTERVAL = 0.75
+local BLADE_RELOAD_INTERVAL = 0.35
+local REFILL_ESCALATION_DELAY = 1.15
+local TOP_REFILL_INTERVAL = 0.60
+local BLADE_RETREAT_BACK_DIST = 115
+local BLADE_RETREAT_HEIGHT = 110
 local RESPAWN_CHECK_INTERVAL = 0.55
 local BLADE_RELOAD_KEY = Enum.KeyCode.R
 local TOGGLE_KEY = Enum.KeyCode.G
@@ -68,6 +70,7 @@ local lastTopRefillTime = 0
 local lastRespawnAttempt = 0
 local deadSince = nil
 local outOfBladesSince = nil
+local bladeRetreatDir = nil
 local lastScan = 0
 local hooksAttached = false
 local wasGrabbedLastFrame = false
@@ -263,6 +266,18 @@ local function setStatus(txt)
 end
 
 -- MOBIL GUI BUTON TETIKLEYICI
+local function sendTouchAt(x, y, holdSec)
+	if not VirtualInputManager then return end
+	pcall(function()
+		VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.Begin.Value, x, y)
+		task.delay(holdSec or 0.04, function()
+			pcall(function()
+				VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.End.Value, x, y)
+			end)
+		end)
+	end)
+end
+
 local function forceTapGuiButton(btn)
 	if not btn then return end
 	local firedAny = false
@@ -297,29 +312,18 @@ local function forceTapGuiButton(btn)
 		end
 	end)
 
-	if not firedAny and VirtualInputManager then
+	if VirtualInputManager then
 		pcall(function()
 			local inset = GuiService:GetGuiInset()
 			local cx = btn.AbsolutePosition.X + (btn.AbsoluteSize.X * 0.5)
 			local cy = btn.AbsolutePosition.Y + (btn.AbsoluteSize.Y * 0.5) + inset.Y
-			VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.Begin.Value, cx, cy)
-			task.delay(0.05, function()
-				pcall(function()
-					VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.End.Value, cx, cy)
-				end)
-			end)
+			sendTouchAt(cx, cy, 0.05)
 		end)
 	end
+	return firedAny
 end
 
-local function isRespawnUiCandidate(obj)
-	if not obj or not (obj:IsA("TextButton") or obj:IsA("ImageButton")) then
-		return false
-	end
-	if obj:IsDescendantOf(gui) then
-		return false
-	end
-
+local function isUiVisible(obj)
 	local cur = obj
 	while cur and cur ~= game do
 		if cur:IsA("GuiObject") and not cur.Visible then
@@ -329,6 +333,16 @@ local function isRespawnUiCandidate(obj)
 			return false
 		end
 		cur = cur.Parent
+	end
+	return true
+end
+
+local function isRespawnUiCandidate(obj)
+	if not obj or not (obj:IsA("TextButton") or obj:IsA("ImageButton")) then
+		return false
+	end
+	if obj:IsDescendantOf(gui) or not isUiVisible(obj) then
+		return false
 	end
 
 	local rawText = obj:IsA("TextButton") and (obj.Text or "") or ""
@@ -585,6 +599,7 @@ local function resetCombatState()
 	table.clear(clearedWeakSpots)
 	deadSince = nil
 	outOfBladesSince = nil
+	bladeRetreatDir = nil
 	state = "HOOK_NAPE"
 	currentTargetNape = nil
 	currentAttackPart = nil
@@ -631,6 +646,7 @@ local function refreshUI()
 
 	reachedOverhead = false
 	outOfBladesSince = nil
+	bladeRetreatDir = nil
 	currentAttackPart = nil
 
 	if not autoEnabled then
@@ -734,7 +750,7 @@ player.CharacterRemoving:Connect(function()
 	end
 end)
 
--- KILIC DAYANIKLILIK / KIRILMA KONTROLU, R YENILEME VE USTTEN YENIDEN DOLDURMA
+-- KILIC DAYANIKLILIK / KIRILMA KONTROLU, MOBIL/R YENILEME VE USTTEN YENIDEN DOLDURMA
 local function isBladeToolName(nameStr)
 	local n = string.lower(tostring(nameStr or ""))
 	return string.find(n, "sword")
@@ -872,11 +888,43 @@ local function checkInventoryBlades(char)
 	return false, nil
 end
 
+local function tapReloadUiButtons()
+	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
+	if not pGui then return false end
+	local tapped = false
+
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isUiVisible(obj) then
+			local rawText = obj:IsA("TextButton") and (obj.Text or "") or ""
+			local combined = string.lower(obj.Name .. " " .. rawText)
+			for _, child in ipairs(obj:GetDescendants()) do
+				if child:IsA("TextLabel") then
+					combined = combined .. " " .. string.lower(child.Text or "")
+				end
+			end
+			if string.find(combined, "reload")
+				or string.find(combined, "blade")
+				or string.find(combined, "sword")
+				or string.find(combined, "kilic")
+				or string.find(combined, "kılıç")
+				or string.find(combined, "swap")
+				or string.find(combined, "change")
+				or string.find(combined, "degis")
+				or string.find(combined, "değiş")
+				or string.find(combined, "yenile") then
+				forceTapGuiButton(obj)
+				tapped = true
+			end
+		end
+	end
+	return tapped
+end
+
 local function triggerTopRefill(char)
 	local now = tick()
 	if (now - lastTopRefillTime) < TOP_REFILL_INTERVAL then return end
 	lastTopRefillTime = now
-	setStatus("Kiliclar Bitti - Ustten Dolduruluyor")
+	setStatus("Geri Cekildi - Ustten Dolduruluyor")
 
 	for _, rootObj in ipairs({ ReplicatedStorage, Workspace, char, player:FindFirstChildOfClass("Backpack") }) do
 		if rootObj then
@@ -891,7 +939,8 @@ local function triggerTopRefill(char)
 						or string.find(n, "tank")
 						or string.find(n, "supply")
 						or string.find(n, "blade")
-						or string.find(n, "sword") then
+						or string.find(n, "sword")
+						or string.find(n, "reload") then
 						pcall(function()
 							desc:FireServer()
 						end)
@@ -902,7 +951,8 @@ local function triggerTopRefill(char)
 						or string.find(n, "refill")
 						or string.find(n, "restock")
 						or string.find(n, "supply")
-						or string.find(n, "blade") then
+						or string.find(n, "blade")
+						or string.find(n, "reload") then
 						pcall(function()
 							desc:InvokeServer()
 						end)
@@ -915,14 +965,15 @@ local function triggerTopRefill(char)
 	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
 	if pGui then
 		for _, obj in ipairs(pGui:GetDescendants()) do
-			if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and obj.Visible then
+			if not obj:IsDescendantOf(gui) and (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isUiVisible(obj) then
 				local combined = string.lower(obj.Name .. " " .. (obj:IsA("TextButton") and (obj.Text or "") or ""))
 				if string.find(combined, "resupply")
 					or string.find(combined, "refill")
 					or string.find(combined, "restock")
 					or string.find(combined, "supply")
 					or string.find(combined, "doldur")
-					or string.find(combined, "yenile") then
+					or string.find(combined, "yenile")
+					or string.find(combined, "reload") then
 					forceTapGuiButton(obj)
 				end
 			end
@@ -938,12 +989,14 @@ local function performBladeReload(char, hum)
 	end
 
 	if (now - outOfBladesSince) < REFILL_ESCALATION_DELAY then
-		setStatus("Kiliclar Kirildi - R Ile Yenileniyor")
+		setStatus("Kilic Kirildi - Geri Cekilip Yenileniyor")
 		if (now - lastBladeReloadTime) >= BLADE_RELOAD_INTERVAL then
 			lastBladeReloadTime = now
+			tapReloadUiButtons()
 			pressKeyOnce(BLADE_RELOAD_KEY, 0.06)
 		end
 	else
+		tapReloadUiButtons()
 		triggerTopRefill(char)
 	end
 
@@ -1063,27 +1116,56 @@ local function findNearestNape(fromPos)
 	return bestNape, bestDist
 end
 
-local function getActiveEscapeKeyFromGui()
+-- TUTULMA SIRASINDA HEM EKRANDAKI HARF TUSUNU HEM DOKUNMA BUTONUNU BUL
+local function getActiveEscapeKeyAndButton()
 	local pGui = player:FindFirstChildWhichIsA("PlayerGui")
-	if not pGui then return nil end
+	if not pGui then return nil, nil end
+
+	local foundKey = nil
+	local foundBtn = nil
 
 	for _, obj in ipairs(pGui:GetDescendants()) do
-		if not obj:IsDescendantOf(gui) and (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible then
-			local txt = string.gsub(obj.Text or "", "%s+", "")
-			if #txt == 1 then
-				local upper = string.upper(txt)
-				if string.match(upper, "^[A-Z]$") then
-					local okEnum, keyEnum = pcall(function()
-						return Enum.KeyCode[upper]
-					end)
-					if okEnum and keyEnum then
-						return keyEnum
+		if not obj:IsDescendantOf(gui) and isUiVisible(obj) then
+			if (obj:IsA("TextButton") or obj:IsA("ImageButton")) then
+				local rawText = obj:IsA("TextButton") and (obj.Text or "") or ""
+				local combined = string.lower(obj.Name .. " " .. rawText)
+				for _, child in ipairs(obj:GetDescendants()) do
+					if child:IsA("TextLabel") then
+						combined = combined .. " " .. string.lower(child.Text or "")
+					end
+				end
+				if string.find(combined, "escape")
+					or string.find(combined, "break")
+					or string.find(combined, "free")
+					or string.find(combined, "struggle")
+					or string.find(combined, "tap")
+					or string.find(combined, "kurtul")
+					or string.find(combined, "bas") then
+					foundBtn = foundBtn or obj
+				end
+			end
+
+			if (obj:IsA("TextLabel") or obj:IsA("TextButton")) then
+				local txt = string.gsub(obj.Text or "", "%s+", "")
+				if #txt == 1 then
+					local upper = string.upper(txt)
+					if string.match(upper, "^[A-Z]$") then
+						local okEnum, keyEnum = pcall(function()
+							return Enum.KeyCode[upper]
+						end)
+						if okEnum and keyEnum then
+							foundKey = foundKey or keyEnum
+							if obj:IsA("TextButton") then
+								foundBtn = foundBtn or obj
+							end
+						end
 					end
 				end
 			end
 		end
 	end
-	return nil
+
+	return foundKey, foundBtn
 end
 
 local function isPlayerGrabbed(char, root, hum)
@@ -1169,19 +1251,28 @@ local function handleGrabbedState(char, root)
 	setNoClip(char, false)
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
-	setStatus("Tutuldu - Kurtuluyor")
+	setStatus("Tutuldu - Dokun/Tus Kurtuluyor")
 
 	local now = tick()
 	if (now - lastGrabKeyPress) < ESCAPE_INTERVAL then return end
 	lastGrabKeyPress = now
 
-	local uiKey = getActiveEscapeKeyFromGui()
+	local uiKey, uiBtn = getActiveEscapeKeyAndButton()
+	if uiBtn then
+		forceTapGuiButton(uiBtn)
+	end
+
 	if uiKey then
 		pressKeyOnce(uiKey, ESCAPE_HOLD_TIME)
 	else
-		local fallbackKey = (math.floor(now / ESCAPE_INTERVAL) % 2 == 0) and Enum.KeyCode.E or Enum.KeyCode.Space
-		pressKeyOnce(fallbackKey, ESCAPE_HOLD_TIME)
+		local fallbackKeys = { Enum.KeyCode.E, Enum.KeyCode.Space, Enum.KeyCode.F }
+		local chosenKey = fallbackKeys[(math.floor(now / ESCAPE_INTERVAL) % #fallbackKeys) + 1]
+		pressKeyOnce(chosenKey, ESCAPE_HOLD_TIME)
 	end
+
+	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local inset = GuiService:GetGuiInset()
+	sendTouchAt(vp.X * 0.5, (vp.Y * 0.5) + inset.Y, ESCAPE_HOLD_TIME)
 end
 
 local function trySmartHook(targetPos, dist)
@@ -1207,7 +1298,6 @@ local function trySmartHook(targetPos, dist)
 	pressKeyOnce(Enum.KeyCode.E, 0.14)
 end
 
--- Ekrana dokunulmadiginda vurus ve dokunmatik akisini canli tutan yardimci
 local function pulseTouchAndTool(char, targetPart, lightOnly)
 	local tool = char and char:FindFirstChildOfClass("Tool")
 	if tool then
@@ -1241,12 +1331,7 @@ local function pulseTouchAndTool(char, targetPart, lightOnly)
 		if VirtualInputManager then
 			local inset = GuiService:GetGuiInset()
 			local ty = cy + inset.Y
-			VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.Begin.Value, cx, ty)
-			task.delay(0.035, function()
-				pcall(function()
-					VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.End.Value, cx, ty)
-				end)
-			end)
+			sendTouchAt(cx, ty, 0.035)
 			if not lightOnly then
 				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
 				task.delay(0.035, function()
@@ -1352,27 +1437,58 @@ RunService.Heartbeat:Connect(function()
 
 		setNoClip(char, true)
 
+		-- KILICLAR KIRILDIYSA YENILENENE KADAR TITANDAN UZAGA VE YUKARIYA GERI CEKIL
 		if autoReloadBladesEnabled then
 			local hasBlade, nextUsableTool = checkInventoryBlades(char)
 			if not hasBlade then
 				releaseHooks()
-				local safeHoverPos = currentTargetNape.Position + Vector3.new(0, 60, 0)
-				local toSafe = safeHoverPos - root.Position
-				if toSafe.Magnitude > 3 then
-					root.AssemblyLinearVelocity = toSafe.Unit * PULL_SPEED
+				reachedOverhead = false
+
+				if not bladeRetreatDir then
+					local flatAway = Vector3.new(
+						root.Position.X - currentTargetNape.Position.X,
+						0,
+						root.Position.Z - currentTargetNape.Position.Z
+					)
+					if flatAway.Magnitude < 0.1 then
+						flatAway = -root.CFrame.LookVector
+						flatAway = Vector3.new(flatAway.X, 0, flatAway.Z)
+					end
+					if flatAway.Magnitude < 0.1 then
+						flatAway = Vector3.new(0, 0, 1)
+					end
+					bladeRetreatDir = flatAway.Unit
+				end
+
+				local safeRetreatPos = currentTargetNape.Position
+					+ (bladeRetreatDir * BLADE_RETREAT_BACK_DIST)
+					+ Vector3.new(0, BLADE_RETREAT_HEIGHT, 0)
+				local toSafe = safeRetreatPos - root.Position
+
+				if toSafe.Magnitude > 4 then
+					root.AssemblyLinearVelocity = toSafe.Unit * math.max(RETREAT_SPEED, PULL_SPEED)
 				else
 					root.AssemblyLinearVelocity = Vector3.zero
 				end
+
 				performBladeReload(char, hum)
 				return
 			else
-				outOfBladesSince = nil
+				if outOfBladesSince ~= nil then
+					outOfBladesSince = nil
+					bladeRetreatDir = nil
+					reachedOverhead = false
+					state = "HOOK_NAPE"
+					stateStartTime = tick()
+					setStatus("Kilic Yenilendi - Saldiriya Donuluyor")
+				end
 				if nextUsableTool and nextUsableTool.Parent ~= char then
 					pcall(function() hum:EquipTool(nextUsableTool) end)
 				end
 			end
 		else
 			outOfBladesSince = nil
+			bladeRetreatDir = nil
 		end
 
 		local now = tick()

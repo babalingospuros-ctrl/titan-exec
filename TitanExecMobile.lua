@@ -24,6 +24,7 @@ local PULL_SPEED = 155
 local RETREAT_SPEED = 125
 local RETREAT_DURATION = 0.70
 local ATTACK_DELAY = 0.20
+local IDLE_KEEPALIVE_INTERVAL = 0.35
 local FAIL_CHECK_WINDOW = 0.85
 local HOOK_COOLDOWN = 0.85
 local SCAN_INTERVAL = 0.65
@@ -57,6 +58,7 @@ local clearedWeakSpots = {}
 
 local stateStartTime = tick()
 local lastAttackTime = 0
+local lastKeepaliveTime = 0
 local lastHookTime = 0
 local lastGrabKeyPress = 0
 local lastGrabCheck = 0
@@ -1205,6 +1207,60 @@ local function trySmartHook(targetPos, dist)
 	pressKeyOnce(Enum.KeyCode.E, 0.14)
 end
 
+-- Ekrana dokunulmadiginda vurus ve dokunmatik akisini canli tutan yardimci
+local function pulseTouchAndTool(char, targetPart, lightOnly)
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if tool then
+		pcall(function() tool:Activate() end)
+		if not lightOnly then
+			if typeof(firetouchinterest) == "function" and targetPart then
+				for _, part in ipairs(tool:GetDescendants()) do
+					if part:IsA("BasePart") then
+						pcall(function()
+							firetouchinterest(part, targetPart, 0)
+							firetouchinterest(part, targetPart, 1)
+						end)
+					end
+				end
+			end
+			for _, desc in ipairs(tool:GetDescendants()) do
+				if desc:IsA("RemoteEvent") then
+					local n = string.lower(desc.Name)
+					if string.find(n, "m1") or string.find(n, "hit") or string.find(n, "slash") or string.find(n, "swing") or string.find(n, "atk") or string.find(n, "attack") or string.find(n, "damage") then
+						pcall(function() desc:FireServer(targetPart, targetPart and targetPart.Position) end)
+					end
+				end
+			end
+		end
+	end
+
+	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local cx, cy = vp.X * 0.55, vp.Y * 0.55
+
+	pcall(function()
+		if VirtualInputManager then
+			local inset = GuiService:GetGuiInset()
+			local ty = cy + inset.Y
+			VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.Begin.Value, cx, ty)
+			task.delay(0.035, function()
+				pcall(function()
+					VirtualInputManager:SendTouchEvent(1, Enum.UserInputState.End.Value, cx, ty)
+				end)
+			end)
+			if not lightOnly then
+				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				task.delay(0.035, function()
+					pcall(function()
+						VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+					end)
+				end)
+			end
+		elseif not lightOnly and typeof(mouse1click) == "function" then
+			mouse1click()
+		end
+	end)
+end
+
 local function performM1(char, targetPart, isWeakSpot)
 	if isWeakSpot then
 		waitingKillCheck = false
@@ -1217,42 +1273,9 @@ local function performM1(char, targetPart, isWeakSpot)
 		setStatus("M1 Atildi - Kontrol")
 	end
 
-	local tool = char:FindFirstChildOfClass("Tool")
-	if tool then
-		pcall(function() tool:Activate() end)
-		if typeof(firetouchinterest) == "function" then
-			for _, part in ipairs(tool:GetDescendants()) do
-				if part:IsA("BasePart") then
-					pcall(function()
-						firetouchinterest(part, targetPart, 0)
-						firetouchinterest(part, targetPart, 1)
-					end)
-				end
-			end
-		end
-		for _, desc in ipairs(tool:GetDescendants()) do
-			if desc:IsA("RemoteEvent") then
-				local n = string.lower(desc.Name)
-				if string.find(n, "m1") or string.find(n, "hit") or string.find(n, "slash") or string.find(n, "swing") or string.find(n, "atk") or string.find(n, "attack") or string.find(n, "damage") then
-					pcall(function() desc:FireServer(targetPart, targetPart.Position) end)
-				end
-			end
-		end
-	end
+	pulseTouchAndTool(char, targetPart, false)
 
-	pcall(function()
-		if typeof(mouse1click) == "function" then
-			mouse1click()
-		elseif VirtualInputManager then
-			local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
-			local cx, cy = vp.X * 0.5, vp.Y * 0.5
-			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-			task.delay(0.04, function()
-				pcall(function() VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
-			end)
-		end
-	end)
-
+	local tool = char and char:FindFirstChildOfClass("Tool")
 	local slashEv = ReplicatedStorage:FindFirstChild("TitanSlashEvent")
 	if slashEv and slashEv:IsA("RemoteEvent") then
 		pcall(function() slashEv:FireServer(targetPart, tool) end)
@@ -1447,6 +1470,7 @@ RunService.Heartbeat:Connect(function()
 		local canStrikeByMode = (not overheadStrikeEnabled) or reachedOverhead
 		if canStrikeByMode and dist <= STRIKE_DISTANCE and (now - lastAttackTime) >= ATTACK_DELAY and not waitingKillCheck then
 			lastAttackTime = now
+			lastKeepaliveTime = now
 			performM1(char, activeTargetPart, attackingWeakSpot)
 			if attackingWeakSpot then
 				task.delay(0.18, function()
@@ -1458,6 +1482,9 @@ RunService.Heartbeat:Connect(function()
 					end
 				end)
 			end
+		elseif (now - lastKeepaliveTime) >= IDLE_KEEPALIVE_INTERVAL then
+			lastKeepaliveTime = now
+			pulseTouchAndTool(char, activeTargetPart, true)
 		end
 	end)
 
